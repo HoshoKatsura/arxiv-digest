@@ -123,7 +123,7 @@ def parse_and_filter(xml_data, regex):
 
   now_utc = datetime.datetime.now(datetime.timezone.utc)
   weekday = now_utc.weekday()
-  lookback_hours = 76 if weekday in (0, 1) else 28
+  lookback_hours = 200 if weekday in (0, 1) else 28
   cutoff = now_utc - datetime.timedelta(hours=lookback_hours)
 
   matched_papers = []
