@@ -83,7 +83,6 @@ const KEYWORDS = [
 
 let allMatchedPapers = [];
 
-// 正規表現の構築
 function buildRegex(keywords) {
   const unique = Array.from(new Set(keywords)).sort((a, b) => b.length - a.length);
   const patterns = unique.map(kw => {
@@ -108,7 +107,6 @@ function highlightText(text) {
   return escapeHtml(text).replace(KEYWORD_REGEX, '<mark>$1</mark>');
 }
 
-// 日本時間の日付文字列(YYYY-MM-DD)をarXiv検索用のUTC文字列(YYYYMMDDHHMM)に変換
 function toArxivUtcTimestamp(dateStr, isEndOfDay) {
   const timePart = isEndOfDay ? "T23:59:59+09:00" : "T00:00:00+09:00";
   const d = new Date(dateStr + timePart);
@@ -122,7 +120,6 @@ function toArxivUtcTimestamp(dateStr, isEndOfDay) {
   );
 }
 
-// 初期日付のセット（デフォルトは4日前〜今日）
 function initDates() {
   const now = new Date();
   const past = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000);
@@ -132,6 +129,35 @@ function initDates() {
   };
   document.getElementById("startDate").value = fmt(past);
   document.getElementById("endDate").value = fmt(now);
+}
+
+// 複数のCORS中継ルートを順番に試してXMLを取得
+async function fetchArxivXml(arxivUrl) {
+  const candidates = [
+    `https://corsproxy.io/?${encodeURIComponent(arxivUrl)}`,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(arxivUrl)}`,
+    `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(arxivUrl)}`,
+    arxivUrl
+  ];
+
+  let lastError = null;
+  for (const targetUrl of candidates) {
+    try {
+      const res = await fetch(targetUrl);
+      if (!res.ok) {
+        lastError = new Error(`HTTP ${res.status}`);
+        continue;
+      }
+      const text = await res.text();
+      if (text.includes("<feed")) {
+        return text;
+      }
+      lastError = new Error("Invalid XML response");
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError || new Error("すべての取得ルートで失敗しました");
 }
 
 async function fetchPapers() {
@@ -147,7 +173,7 @@ async function fetchPapers() {
   }
 
   btn.disabled = true;
-  status.textContent = "arXiv サーバーから論文を取得中...（数秒かかります）";
+  status.textContent = "arXiv サーバーから論文を取得中...（5〜10秒ほどかかります）";
   resultsEl.innerHTML = "";
 
   const startUtc = toArxivUtcTimestamp(startStr, false);
@@ -155,12 +181,10 @@ async function fetchPapers() {
   const catQuery = CATEGORIES.map(c => `cat:${c}`).join(" OR ");
   const fullQuery = `(${catQuery}) AND lastUpdatedDate:[${startUtc} TO ${endUtc}]`;
 
-  const url = `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(fullQuery)}&sortBy=lastUpdatedDate&sortOrder=descending&max_results=1000`;
+  const url = `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(fullQuery)}&sortBy=lastUpdatedDate&sortOrder=descending&max_results=600`;
 
   try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP error: ${res.status}`);
-    const xmlText = await res.text();
+    const xmlText = await fetchArxivXml(url);
     const parser = new DOMParser();
     const xmlDoc = parser.parseFromString(xmlText, "text/xml");
     const entries = Array.from(xmlDoc.getElementsByTagName("entry"));
@@ -213,7 +237,7 @@ async function fetchPapers() {
     status.innerHTML = `期間内の全取得数: ${entries.length} 件 / <strong>キーワード一致: ${allMatchedPapers.length} 件</strong>`;
     renderPapers();
   } catch (err) {
-    status.textContent = `取得中にエラーが発生しました（arXivサーバーの混雑または通信エラー）: ${err.message}`;
+    status.textContent = `取得中にエラーが発生しました: ${err.message}`;
   } finally {
     btn.disabled = false;
   }
