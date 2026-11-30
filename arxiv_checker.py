@@ -3,6 +3,8 @@ import html
 from itertools import groupby
 import os
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -25,7 +27,6 @@ CATEGORY_NAMES = {
 
 CATEGORIES = list(CATEGORY_NAMES.keys())
 
-# arXiv のエイリアス正規化マップ
 CATEGORY_ALIASES = {
     "math.MP": "math-ph",
 }
@@ -116,32 +117,51 @@ def build_regex(keywords):
   return re.compile("(" + "|".join(patterns) + ")", re.IGNORECASE)
 
 
-def fetch_arxiv_papers(categories, max_results=600):
+def fetch_arxiv_papers(categories, total_results=750, page_size=250):
   cat_query = " OR ".join(f"cat:{c}" for c in categories)
-  params = {
-      "search_query": cat_query,
-      "sortBy": "lastUpdatedDate",
-      "sortOrder": "descending",
-      "max_results": str(max_results),
-  }
-  url = "http://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
-  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-  with urllib.request.urlopen(req, timeout=60) as res:
-    return res.read()
+  xml_pages = []
+
+  for start in range(0, total_results, page_size):
+    params = {
+        "search_query": cat_query,
+        "sortBy": "lastUpdatedDate",
+        "sortOrder": "descending",
+        "start": str(start),
+        "max_results": str(page_size),
+    }
+    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "arxiv-digest-bot/1.0"}
+    )
+
+    # 一時的な 503 やタイムアウトに備えて最大 3 回リトライ
+    for attempt in range(3):
+      try:
+        with urllib.request.urlopen(req, timeout=45) as res:
+          xml_pages.append(res.read())
+        break
+      except (urllib.error.URLError, TimeoutError) as e:
+        if attempt == 2:
+          raise
+        time.sleep(5 * (attempt + 1))
+
+    # arXiv API 規約に従いリクエスト間に 3 秒待機
+    if start + page_size < total_results:
+      time.sleep(3)
+
+  return xml_pages
 
 
-def parse_and_filter(xml_data, regex):
+def parse_and_filter(xml_pages, regex):
   ns = {
       "atom": "http://www.w3.org/2005/Atom",
       "arxiv": "http://arxiv.org/schemas/atom",
   }
-  root = ET.fromstring(xml_data)
 
   now_utc = datetime.datetime.now(datetime.timezone.utc)
   jst = datetime.timezone(datetime.timedelta(hours=9))
   today_jst = now_utc.astimezone(jst).date()
 
-  # arXiv の締切（14:00 ET = 18:00/19:00 UTC）より余裕を持たせた 17:00 UTC を基準に固定
   base_utc = datetime.datetime(
       today_jst.year,
       today_jst.month,
@@ -150,16 +170,13 @@ def parse_and_filter(xml_data, regex):
       0,
       tzinfo=datetime.timezone.utc,
   )
-  wd = today_jst.weekday()  # 0:月, 1:火, 2:水, 3:木, 4:金, 5:土, 6:日
+  wd = today_jst.weekday()
 
   if wd in (0, 1):
-    # 月曜は前週木曜 17:00 UTC、火曜は前週金曜 17:00 UTC
     cutoff = base_utc - datetime.timedelta(days=4)
   elif wd in (2, 3, 4):
-    # 水・木・金はそれぞれ 2日前（月・火・水）の 17:00 UTC
     cutoff = base_utc - datetime.timedelta(days=2)
   else:
-    # 土・日に手動実行した場合は金曜公開分（直前の水曜 17:00 UTC）を対象にする
     cutoff = base_utc - datetime.timedelta(days=wd - 2)
 
   lookback_hours = max(0, int((now_utc - cutoff).total_seconds() // 3600))
@@ -167,80 +184,91 @@ def parse_and_filter(xml_data, regex):
   matched_papers = []
   seen_ids = set()
 
-  for entry in root.findall("atom:entry", ns):
-    raw_id = entry.find("atom:id", ns).text.strip()
-    arxiv_id = raw_id.split("/abs/")[-1].split("v")[0]
-    if arxiv_id in seen_ids:
-      continue
-    seen_ids.add(arxiv_id)
+  for xml_data in xml_pages:
+    root = ET.fromstring(xml_data)
+    for entry in root.findall("atom:entry", ns):
+      id_el = entry.find("atom:id", ns)
+      updated_el = entry.find("atom:updated", ns)
+      published_el = entry.find("atom:published", ns)
+      if id_el is None or updated_el is None or published_el is None:
+        continue
 
-    updated_str = entry.find("atom:updated", ns).text.strip()
-    published_str = entry.find("atom:published", ns).text.strip()
-    updated_dt = datetime.datetime.fromisoformat(
-        updated_str.replace("Z", "+00:00")
-    )
-    published_dt = datetime.datetime.fromisoformat(
-        published_str.replace("Z", "+00:00")
-    )
+      raw_id = id_el.text.strip()
+      if "/abs/" not in raw_id:
+        continue
+      arxiv_id = raw_id.split("/abs/")[-1].split("v")[0]
+      if arxiv_id in seen_ids:
+        continue
+      seen_ids.add(arxiv_id)
 
-    if updated_dt < cutoff:
-      continue
-
-    title = " ".join(entry.find("atom:title", ns).text.split())
-    summary = " ".join(entry.find("atom:summary", ns).text.split())
-    combined_text = f"{title}\n{summary}"
-
-    hits = regex.findall(combined_text)
-    if not hits:
-      continue
-
-    unique_hits = sorted(
-        set(h.lower() for h in hits), key=lambda x: combined_text.lower().find(x)
-    )
-    authors = [
-        a.find("atom:name", ns).text.strip()
-        for a in entry.findall("atom:author", ns)
-    ]
-    cats = [
-        normalize_cat(c.attrib["term"])
-        for c in entry.findall("atom:category", ns)
-    ]
-
-    primary_el = entry.find("arxiv:primary_category", ns)
-    raw_main = (
-        normalize_cat(primary_el.attrib["term"])
-        if primary_el is not None
-        else (cats[0] if cats else "other")
-    )
-
-    # 主カテゴリーが監視リストにあればそれを採用し、なければリスト内の該当カテゴリーのうち定義順が最上位のものを採用
-    if raw_main in CATEGORIES:
-      display_cat = raw_main
-    else:
-      matched_in_list = [c for c in cats if c in CATEGORIES]
-      display_cat = (
-          min(matched_in_list, key=lambda c: CATEGORIES.index(c))
-          if matched_in_list
-          else raw_main
+      updated_dt = datetime.datetime.fromisoformat(
+          updated_el.text.strip().replace("Z", "+00:00")
+      )
+      published_dt = datetime.datetime.fromisoformat(
+          published_el.text.strip().replace("Z", "+00:00")
       )
 
-    is_new = (updated_dt - published_dt).total_seconds() < 86400
+      if updated_dt < cutoff:
+        continue
 
-    matched_papers.append({
-        "id": arxiv_id,
-        "url": f"https://arxiv.org/abs/{arxiv_id}",
-        "pdf": f"https://arxiv.org/pdf/{arxiv_id}.pdf",
-        "title": title,
-        "summary": summary,
-        "authors": ", ".join(authors),
-        "main_category": display_cat,
-        "categories": list(dict.fromkeys(cats)),
-        "hits": unique_hits,
-        "is_new": is_new,
-        "updated_ts": updated_dt.timestamp(),
-    })
+      title_el = entry.find("atom:title", ns)
+      summary_el = entry.find("atom:summary", ns)
+      title = " ".join((title_el.text or "").split())
+      summary = " ".join((summary_el.text or "").split())
+      combined_text = f"{title}\n{summary}"
 
-  # 1. CATEGORIES の定義順、2. 同一カテゴリー内は新しい順
+      hits = regex.findall(combined_text)
+      if not hits:
+        continue
+
+      unique_hits = sorted(
+          set(h.lower() for h in hits),
+          key=lambda x: combined_text.lower().find(x),
+      )
+      authors = [
+          a.find("atom:name", ns).text.strip()
+          for a in entry.findall("atom:author", ns)
+          if a.find("atom:name", ns) is not None
+      ]
+      cats = [
+          normalize_cat(c.attrib["term"])
+          for c in entry.findall("atom:category", ns)
+          if "term" in c.attrib
+      ]
+
+      primary_el = entry.find("arxiv:primary_category", ns)
+      raw_main = (
+          normalize_cat(primary_el.attrib["term"])
+          if (primary_el is not None and "term" in primary_el.attrib)
+          else (cats[0] if cats else "other")
+      )
+
+      if raw_main in CATEGORIES:
+        display_cat = raw_main
+      else:
+        matched_in_list = [c for c in cats if c in CATEGORIES]
+        display_cat = (
+            min(matched_in_list, key=lambda c: CATEGORIES.index(c))
+            if matched_in_list
+            else raw_main
+        )
+
+      is_new = (updated_dt - published_dt).total_seconds() < 86400
+
+      matched_papers.append({
+          "id": arxiv_id,
+          "url": f"https://arxiv.org/abs/{arxiv_id}",
+          "pdf": f"https://arxiv.org/pdf/{arxiv_id}.pdf",
+          "title": title,
+          "summary": summary,
+          "authors": ", ".join(authors),
+          "main_category": display_cat,
+          "categories": list(dict.fromkeys(cats)),
+          "hits": unique_hits,
+          "is_new": is_new,
+          "updated_ts": updated_dt.timestamp(),
+      })
+
   def sort_key(paper):
     cat = paper["main_category"]
     cat_rank = (
@@ -269,4 +297,117 @@ def generate_html(papers, regex, lookback_hours, output_path):
     anchor_id = "cat-" + re.sub(r"[^a-zA-Z0-9_-]", "-", main_cat)
     cat_desc = CATEGORY_NAMES.get(main_cat, "")
     heading_label = (
-        f"{html
+        f"{html.escape(main_cat)} — {html.escape(cat_desc)}"
+        if cat_desc
+        else html.escape(main_cat)
+    )
+
+    nav_links.append(
+        f'<a class="nav-pill" href="#{anchor_id}">{html.escape(main_cat)}'
+        f" ({len(group_papers)})</a>"
+    )
+
+    cards_html = []
+    for p in group_papers:
+      badge = (
+          '<span class="badge new">NEW</span>'
+          if p["is_new"]
+          else '<span class="badge upd">Updated</span>'
+      )
+      cat_tags = " ".join(
+          f'<span class="cat {"primary" if c == main_cat else ""}">{html.escape(c)}</span>'
+          for c in p["categories"]
+      )
+      hit_tags = " ".join(
+          f'<span class="kw">{html.escape(k)}</span>' for k in p["hits"]
+      )
+      title_hl = highlight_text(p["title"], regex)
+      summary_hl = highlight_text(p["summary"], regex)
+
+      cards_html.append(f"""
+            <div class="card">
+                <div class="meta">
+                    {badge}
+                    <a class="arxiv-id" href="{p['url']}" target="_blank">arXiv:{p['id']}</a>
+                    <a class="pdf-link" href="{p['pdf']}" target="_blank">[PDF]</a>
+                    {cat_tags}
+                </div>
+                <h3 class="title"><a href="{p['url']}" target="_blank">{title_hl}</a></h3>
+                <div class="authors">{html.escape(p['authors'])}</div>
+                <div class="hits">Matched: {hit_tags}</div>
+                <p class="abstract">{summary_hl}</p>
+            </div>
+            """)
+
+    sections_html.append(f"""
+        <section id="{anchor_id}" class="cat-section">
+            <h2 class="cat-heading">{heading_label} <span class="cat-count">({len(group_papers)})</span></h2>
+            {''.join(cards_html)}
+        </section>
+        """)
+
+  nav_html = (
+      f'<nav class="cat-nav">{"".join(nav_links)}</nav>' if nav_links else ""
+  )
+  body_content = (
+      "\n".join(sections_html)
+      if sections_html
+      else "<p>該当する新着論文はありませんでした。</p>"
+  )
+
+  html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>arXiv Daily Digest ({today_str})</title>
+<style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; background: #f8f9fa; color: #222; line-height: 1.55; }}
+    header {{ border-bottom: 2px solid #b31b1b; padding-bottom: 12px; margin-bottom: 20px; }}
+    h1 {{ font-size: 1.4rem; margin: 0 0 6px 0; color: #b31b1b; }}
+    .sub {{ font-size: 0.9rem; color: #555; }}
+    .cat-nav {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
+    .nav-pill {{ background: #fff; border: 1px solid #d0d7de; color: #24292f; padding: 4px 10px; border-radius: 999px; font-size: 0.82rem; text-decoration: none; }}
+    .nav-pill:hover {{ background: #b31b1b; color: #fff; border-color: #b31b1b; }}
+    .cat-section {{ margin-top: 28px; }}
+    .cat-heading {{ font-size: 1.15rem; color: #b31b1b; border-left: 4px solid #b31b1b; padding-left: 10px; margin-bottom: 14px; }}
+    .cat-count {{ font-size: 0.9rem; color: #666; font-weight: normal; }}
+    .card {{ background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 16px 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}
+    .meta {{ font-size: 0.85rem; margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+    .badge {{ padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 0.75rem; }}
+    .badge.new {{ background: #d4edda; color: #155724; }}
+    .badge.upd {{ background: #e2e3e5; color: #383d41; }}
+    .arxiv-id {{ font-weight: bold; color: #b31b1b; text-decoration: none; }}
+    .pdf-link {{ color: #0056b3; text-decoration: none; }}
+    .cat {{ background: #f1f3f5; color: #495057; padding: 2px 6px; border-radius: 4px; font-size: 0.78rem; }}
+    .cat.primary {{ background: #e7f1ff; color: #004085; font-weight: 600; }}
+    .title {{ font-size: 1.1rem; margin: 6px 0; }}
+    .title a {{ color: #111; text-decoration: none; }}
+    .title a:hover {{ text-decoration: underline; }}
+    .authors {{ font-size: 0.88rem; color: #444; margin-bottom: 8px; }}
+    .hits {{ font-size: 0.82rem; margin-bottom: 10px; }}
+    .kw {{ background: #fff3cd; border: 1px solid #ffeeba; color: #856404; padding: 1px 6px; border-radius: 4px; margin-right: 4px; display: inline-block; }}
+    .abstract {{ font-size: 0.92rem; color: #333; margin: 0; }}
+    mark {{ background-color: #fff176; padding: 0 2px; border-radius: 2px; }}
+</style>
+</head>
+<body>
+<header>
+    <h1>arXiv Daily Filtered Digest</h1>
+    <div class="sub">Generated: {today_str} | Found: <strong>{len(papers)}</strong> papers (past {lookback_hours} hours)</div>
+    {nav_html}
+</header>
+{body_content}
+</body>
+</html>
+"""
+  os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+  with open(output_path, "w", encoding="utf-8") as f:
+    f.write(html_doc)
+
+
+if __name__ == "__main__":
+  regex = build_regex(KEYWORDS)
+  xml_pages = fetch_arxiv_papers(CATEGORIES)
+  papers, hours = parse_and_filter(xml_pages, regex)
+  generate_html(papers, regex, hours, "public/index.html")
