@@ -116,7 +116,7 @@ def build_regex(keywords):
   return re.compile("(" + "|".join(patterns) + ")", re.IGNORECASE)
 
 
-def fetch_arxiv_papers(categories, max_results=1000):
+def fetch_arxiv_papers(categories, max_results=600):
   cat_query = " OR ".join(f"cat:{c}" for c in categories)
   params = {
       "search_query": cat_query,
@@ -126,7 +126,7 @@ def fetch_arxiv_papers(categories, max_results=1000):
   }
   url = "http://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
   req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-  with urllib.request.urlopen(req, timeout=30) as res:
+  with urllib.request.urlopen(req, timeout=60) as res:
     return res.read()
 
 
