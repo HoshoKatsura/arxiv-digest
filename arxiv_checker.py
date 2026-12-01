@@ -134,18 +134,16 @@ def fetch_arxiv_papers(categories, total_results=750, page_size=250):
         url, headers={"User-Agent": "arxiv-digest-bot/1.0"}
     )
 
-    # 一時的な 503 やタイムアウトに備えて最大 3 回リトライ
     for attempt in range(3):
       try:
         with urllib.request.urlopen(req, timeout=45) as res:
           xml_pages.append(res.read())
         break
-      except (urllib.error.URLError, TimeoutError) as e:
+      except (urllib.error.URLError, TimeoutError):
         if attempt == 2:
           raise
         time.sleep(5 * (attempt + 1))
 
-    # arXiv API 規約に従いリクエスト間に 3 秒待機
     if start + page_size < total_results:
       time.sleep(3)
 
@@ -285,9 +283,19 @@ def highlight_text(text, regex):
   return regex.sub(r"<mark>\1</mark>", escaped)
 
 
-def generate_html(papers, regex, lookback_hours, output_path):
+def generate_html(
+    papers,
+    regex,
+    lookback_hours,
+    output_path,
+    default_mode="new",
+    show_filter_bar=True,
+):
   jst = datetime.timezone(datetime.timedelta(hours=9))
   today_str = datetime.datetime.now(jst).strftime("%Y-%m-%d %H:%M JST")
+
+  new_count = sum(1 for p in papers if p["is_new"])
+  upd_count = len(papers) - new_count
 
   nav_links = []
   sections_html = []
@@ -303,12 +311,14 @@ def generate_html(papers, regex, lookback_hours, output_path):
     )
 
     nav_links.append(
-        f'<a class="nav-pill" href="#{anchor_id}">{html.escape(main_cat)}'
-        f" ({len(group_papers)})</a>"
+        f'<a class="nav-pill" data-target="{anchor_id}"'
+        f' href="#{anchor_id}">{html.escape(main_cat)} <span'
+        f' class="pill-count">({len(group_papers)})</span></a>'
     )
 
     cards_html = []
     for p in group_papers:
+      status = "new" if p["is_new"] else "updated"
       badge = (
           '<span class="badge new">NEW</span>'
           if p["is_new"]
@@ -325,7 +335,7 @@ def generate_html(papers, regex, lookback_hours, output_path):
       summary_hl = highlight_text(p["summary"], regex)
 
       cards_html.append(f"""
-            <div class="card">
+            <div class="card" data-status="{status}">
                 <div class="meta">
                     {badge}
                     <a class="arxiv-id" href="{p['url']}" target="_blank">arXiv:{p['id']}</a>
@@ -345,6 +355,16 @@ def generate_html(papers, regex, lookback_hours, output_path):
             {''.join(cards_html)}
         </section>
         """)
+
+  filter_bar_html = ""
+  if show_filter_bar and papers:
+    filter_bar_html = f"""
+        <div class="filter-bar">
+            <button class="filter-btn" data-filter="new" onclick="setFilter('new')">NEW のみ ({new_count})</button>
+            <button class="filter-btn" data-filter="updated" onclick="setFilter('updated')">Updated のみ ({upd_count})</button>
+            <button class="filter-btn" data-filter="all" onclick="setFilter('all')">すべて ({len(papers)})</button>
+        </div>
+        """
 
   nav_html = (
       f'<nav class="cat-nav">{"".join(nav_links)}</nav>' if nav_links else ""
@@ -366,6 +386,10 @@ def generate_html(papers, regex, lookback_hours, output_path):
     header {{ border-bottom: 2px solid #b31b1b; padding-bottom: 12px; margin-bottom: 20px; }}
     h1 {{ font-size: 1.4rem; margin: 0 0 6px 0; color: #b31b1b; }}
     .sub {{ font-size: 0.9rem; color: #555; }}
+    .filter-bar {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
+    .filter-btn {{ background: #fff; border: 1px solid #b31b1b; color: #b31b1b; padding: 5px 12px; border-radius: 6px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }}
+    .filter-btn:hover {{ background: #fdf2f2; }}
+    .filter-btn.active {{ background: #b31b1b; color: #fff; }}
     .cat-nav {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
     .nav-pill {{ background: #fff; border: 1px solid #d0d7de; color: #24292f; padding: 4px 10px; border-radius: 999px; font-size: 0.82rem; text-decoration: none; }}
     .nav-pill:hover {{ background: #b31b1b; color: #fff; border-color: #b31b1b; }}
@@ -394,10 +418,51 @@ def generate_html(papers, regex, lookback_hours, output_path):
 <body>
 <header>
     <h1>arXiv Daily Filtered Digest</h1>
-    <div class="sub">Generated: {today_str} | Found: <strong>{len(papers)}</strong> papers (past {lookback_hours} hours)</div>
+    <div class="sub">Generated: {today_str} | Total: <strong>{len(papers)}</strong> (NEW: <strong>{new_count}</strong>, Updated: <strong>{upd_count}</strong> | past {lookback_hours} hours)</div>
+    {filter_bar_html}
     {nav_html}
 </header>
+<p id="empty-filter-msg" style="display:none;">選択中の条件に該当する論文はありません。</p>
 {body_content}
+<script>
+function setFilter(mode) {{
+    document.querySelectorAll('.filter-btn').forEach(function(btn) {{
+        btn.classList.toggle('active', btn.dataset.filter === mode);
+    }});
+
+    var totalVisible = 0;
+    document.querySelectorAll('.cat-section').forEach(function(sec) {{
+        var cards = sec.querySelectorAll('.card');
+        var visibleCount = 0;
+        cards.forEach(function(card) {{
+            var show = (mode === 'all') || (card.dataset.status === mode);
+            card.style.display = show ? '' : 'none';
+            if (show) visibleCount++;
+        }});
+
+        totalVisible += visibleCount;
+        sec.style.display = visibleCount > 0 ? '' : 'none';
+        var countEl = sec.querySelector('.cat-count');
+        if (countEl) countEl.textContent = '(' + visibleCount + ')';
+
+        var pill = document.querySelector('.nav-pill[data-target="' + sec.id + '"]');
+        if (pill) {{
+            pill.style.display = visibleCount > 0 ? '' : 'none';
+            var pillCount = pill.querySelector('.pill-count');
+            if (pillCount) pillCount.textContent = '(' + visibleCount + ')';
+        }}
+    }});
+
+    var emptyMsg = document.getElementById('empty-filter-msg');
+    if (emptyMsg) emptyMsg.style.display = (totalVisible === 0) ? '' : 'none';
+}}
+
+document.addEventListener('DOMContentLoaded', function() {{
+    if (document.querySelector('.filter-bar')) {{
+        setFilter('{default_mode}');
+    }}
+}});
+</script>
 </body>
 </html>
 """
@@ -410,4 +475,24 @@ if __name__ == "__main__":
   regex = build_regex(KEYWORDS)
   xml_pages = fetch_arxiv_papers(CATEGORIES)
   papers, hours = parse_and_filter(xml_pages, regex)
-  generate_html(papers, regex, hours, "public/index.html")
+
+  # 1. メインページ（最初は NEW のみ表示・ボタンで Updated やすべてに切替可能）
+  generate_html(
+      papers,
+      regex,
+      hours,
+      "public/index.html",
+      default_mode="new",
+      show_filter_bar=True,
+  )
+
+  # 2. NEW 専用ページ（URL末尾に /new.html をつけて開く用）
+  new_only_papers = [p for p in papers if p["is_new"]]
+  generate_html(
+      new_only_papers,
+      regex,
+      hours,
+      "public/new.html",
+      default_mode="all",
+      show_filter_bar=False,
+  )
