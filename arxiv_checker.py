@@ -1,4 +1,5 @@
 import datetime
+import email.utils
 import html
 from itertools import groupby
 import os
@@ -117,74 +118,164 @@ def build_regex(keywords):
   return re.compile("(" + "|".join(patterns) + ")", re.IGNORECASE)
 
 
-def _request_arxiv_page(cat_query, start, max_results, headers, retries=3):
-  params = {
-      "search_query": cat_query,
-      "sortBy": "lastUpdatedDate",
-      "sortOrder": "descending",
-      "start": str(start),
-      "max_results": str(max_results),
-  }
-  url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
-
+def _http_get(url, headers, retries=3):
   for attempt in range(retries):
     req = urllib.request.Request(url, headers=headers)
     try:
       with urllib.request.urlopen(req, timeout=60) as res:
         return res.read()
     except urllib.error.HTTPError as e:
-      print(
-          f"arXiv API HTTP {e.code} (start={start}, attempt"
-          f" {attempt + 1}/{retries})"
-      )
+      print(f"HTTP {e.code} for {url} (attempt {attempt + 1}/{retries})")
       if attempt == retries - 1:
         raise
-      time.sleep(10 * (attempt + 1))
+      time.sleep(5 * (attempt + 1))
     except (urllib.error.URLError, TimeoutError) as e:
-      print(
-          f"arXiv API network error: {e} (start={start}, attempt"
-          f" {attempt + 1}/{retries})"
-      )
+      print(f"Network error for {url}: {e} (attempt {attempt + 1}/{retries})")
       if attempt == retries - 1:
         raise
-      time.sleep(10 * (attempt + 1))
+      time.sleep(5 * (attempt + 1))
 
 
-def fetch_arxiv_papers(categories, total_results=750, page_size=250):
-  cat_query = " OR ".join(f"cat:{c}" for c in categories)
+def fetch_arxiv_papers(categories, total_results=750):
   headers = {
-      "User-Agent": "arxiv-daily-digest/1.0 (mailto:your-email@example.com)",
-      "Accept": "application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+      "User-Agent": (
+          "Mozilla/5.0 (compatible; ArxivDigestReader/1.0;"
+          " +https://github.com)"
+      ),
+      "Accept": (
+          "application/rss+xml, application/atom+xml, application/xml,"
+          " text/xml;q=0.9, */*;q=0.8"
+      ),
   }
 
-  # 連続アクセスによる 403 回避のため、まずは 1 回のリクエストで全件取得を試みる
+  # 1. 第一選択: rss.arxiv.org の統合フィード（1回のリクエストで全カテゴリーの新着・更新を取得）
+  rss_url = "https://rss.arxiv.org/rss/" + "+".join(categories)
   try:
-    single_page = _request_arxiv_page(
-        cat_query, start=0, max_results=total_results, headers=headers
+    rss_xml = _http_get(rss_url, headers=headers, retries=3)
+    return [rss_xml]
+  except Exception as e:
+    print(f"RSS fetch failed ({e}); falling back to export.arxiv.org API...")
+
+  # 2. フォールバック: export.arxiv.org API
+  cat_query = " OR ".join(f"cat:{c}" for c in categories)
+  params = {
+      "search_query": cat_query,
+      "sortBy": "lastUpdatedDate",
+      "sortOrder": "descending",
+      "start": "0",
+      "max_results": str(total_results),
+  }
+  api_url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(
+      params
+  )
+  api_xml = _http_get(api_url, headers=headers, retries=3)
+  return [api_xml]
+
+
+def _parse_rss_feed(root, regex):
+  channel = root.find("channel")
+  if channel is None:
+    return [], "daily RSS"
+
+  pub_text = channel.findtext("pubDate")
+  if pub_text:
+    try:
+      pub_dt = email.utils.parsedate_to_datetime(pub_text.strip())
+      source_label = f"RSS feed: {pub_dt.strftime('%Y-%m-%d')}"
+    except Exception:
+      source_label = "daily RSS feed"
+  else:
+    source_label = "daily RSS feed"
+
+  matched_papers = []
+  seen_ids = set()
+
+  for idx, item in enumerate(channel.findall("item")):
+    raw_link = (item.findtext("link") or "").strip()
+    raw_guid = (item.findtext("guid") or "").strip()
+
+    if "/abs/" in raw_link:
+      arxiv_id = raw_link.split("/abs/")[-1].split("v")[0].strip()
+    elif "arXiv.org:" in raw_guid:
+      arxiv_id = raw_guid.split("arXiv.org:")[-1].split("v")[0].strip()
+    else:
+      continue
+
+    if not arxiv_id or arxiv_id in seen_ids:
+      continue
+    seen_ids.add(arxiv_id)
+
+    raw_title = " ".join((item.findtext("title") or "").split())
+    title = re.sub(r"\s*\(arXiv:[^)]+\)\s*$", "", raw_title)
+
+    raw_desc = item.findtext("description") or ""
+    ann_match = re.search(
+        r"Announce Type:\s*([a-zA-Z-]+)", raw_desc, re.IGNORECASE
     )
-    return [single_page]
-  except urllib.error.HTTPError as e:
-    # 403/429 は分割しても拒否されるためそのまま送出
-    if e.code in (403, 429):
-      raise
-    print("Single-request fetch failed; falling back to paginated fetch...")
-  except (urllib.error.URLError, TimeoutError):
-    print("Single-request fetch timed out; falling back to paginated fetch...")
+    announce_type = ann_match.group(1).lower() if ann_match else "new"
 
-  # フォールバック：タイムアウト等の場合のみ 250 件ずつ（5 秒間隔）で取得
-  xml_pages = []
-  for start in range(0, total_results, page_size):
-    page = _request_arxiv_page(
-        cat_query, start=start, max_results=page_size, headers=headers
+    if "Abstract:" in raw_desc:
+      abstract_raw = raw_desc.split("Abstract:", 1)[1]
+    else:
+      abstract_raw = raw_desc
+    abstract_clean = html.unescape(re.sub(r"<[^>]+>", " ", abstract_raw))
+    summary = " ".join(abstract_clean.split())
+
+    combined_text = f"{title}\n{summary}"
+    hits = regex.findall(combined_text)
+    if not hits:
+      continue
+
+    unique_hits = sorted(
+        set(h.lower() for h in hits),
+        key=lambda x: combined_text.lower().find(x),
     )
-    xml_pages.append(page)
-    if start + page_size < total_results:
-      time.sleep(5)
 
-  return xml_pages
+    dc_creators = [
+        " ".join((el.text or "").split())
+        for el in item.findall("{http://purl.org/dc/elements/1.1/}creator")
+        if el.text and el.text.strip()
+    ]
+    authors_str = ", ".join(dc_creators)
+
+    cats = [
+        normalize_cat(el.text.strip())
+        for el in item.findall("category")
+        if el.text and el.text.strip()
+    ]
+    raw_main = cats[0] if cats else "other"
+
+    if raw_main in CATEGORIES:
+      display_cat = raw_main
+    else:
+      matched_in_list = [c for c in cats if c in CATEGORIES]
+      display_cat = (
+          min(matched_in_list, key=lambda c: CATEGORIES.index(c))
+          if matched_in_list
+          else raw_main
+      )
+
+    # new / cross は初出（NEW）、replace / replace-cross は改訂（Updated）
+    is_new = announce_type in ("new", "cross")
+
+    matched_papers.append({
+        "id": arxiv_id,
+        "url": f"https://arxiv.org/abs/{arxiv_id}",
+        "pdf": f"https://arxiv.org/pdf/{arxiv_id}.pdf",
+        "title": title,
+        "summary": summary,
+        "authors": authors_str,
+        "main_category": display_cat,
+        "categories": list(dict.fromkeys(cats)),
+        "hits": unique_hits,
+        "is_new": is_new,
+        "updated_ts": -idx,  # RSS フィード内の掲載順を保持
+    })
+
+  return matched_papers, source_label
 
 
-def parse_and_filter(xml_pages, regex):
+def _parse_atom_pages(xml_pages, regex):
   ns = {
       "atom": "http://www.w3.org/2005/Atom",
       "arxiv": "http://arxiv.org/schemas/atom",
@@ -212,6 +303,7 @@ def parse_and_filter(xml_pages, regex):
     cutoff = base_utc - datetime.timedelta(days=wd - 2)
 
   lookback_hours = max(0, int((now_utc - cutoff).total_seconds() // 3600))
+  source_label = f"past {lookback_hours} hours"
 
   matched_papers = []
   seen_ids = set()
@@ -301,6 +393,19 @@ def parse_and_filter(xml_pages, regex):
           "updated_ts": updated_dt.timestamp(),
       })
 
+  return matched_papers, source_label
+
+
+def parse_and_filter(xml_pages, regex):
+  if not xml_pages:
+    return [], "no data"
+
+  first_root = ET.fromstring(xml_pages[0])
+  if first_root.tag == "rss":
+    matched_papers, source_label = _parse_rss_feed(first_root, regex)
+  else:
+    matched_papers, source_label = _parse_atom_pages(xml_pages, regex)
+
   def sort_key(paper):
     cat = paper["main_category"]
     cat_rank = (
@@ -309,7 +414,7 @@ def parse_and_filter(xml_pages, regex):
     return (cat_rank, -paper["updated_ts"])
 
   matched_papers.sort(key=sort_key)
-  return matched_papers, lookback_hours
+  return matched_papers, source_label
 
 
 def highlight_text(text, regex):
@@ -320,7 +425,7 @@ def highlight_text(text, regex):
 def generate_html(
     papers,
     regex,
-    lookback_hours,
+    source_label,
     output_path,
     default_mode="new",
     show_filter_bar=True,
@@ -426,107 +531,4 @@ def generate_html(
     .filter-btn.active {{ background: #b31b1b; color: #fff; }}
     .cat-nav {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
     .nav-pill {{ background: #fff; border: 1px solid #d0d7de; color: #24292f; padding: 4px 10px; border-radius: 999px; font-size: 0.82rem; text-decoration: none; }}
-    .nav-pill:hover {{ background: #b31b1b; color: #fff; border-color: #b31b1b; }}
-    .cat-section {{ margin-top: 28px; }}
-    .cat-heading {{ font-size: 1.15rem; color: #b31b1b; border-left: 4px solid #b31b1b; padding-left: 10px; margin-bottom: 14px; }}
-    .cat-count {{ font-size: 0.9rem; color: #666; font-weight: normal; }}
-    .card {{ background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 16px 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}
-    .meta {{ font-size: 0.85rem; margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
-    .badge {{ padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 0.75rem; }}
-    .badge.new {{ background: #d4edda; color: #155724; }}
-    .badge.upd {{ background: #e2e3e5; color: #383d41; }}
-    .arxiv-id {{ font-weight: bold; color: #b31b1b; text-decoration: none; }}
-    .pdf-link {{ color: #0056b3; text-decoration: none; }}
-    .cat {{ background: #f1f3f5; color: #495057; padding: 2px 6px; border-radius: 4px; font-size: 0.78rem; }}
-    .cat.primary {{ background: #e7f1ff; color: #004085; font-weight: 600; }}
-    .title {{ font-size: 1.1rem; margin: 6px 0; }}
-    .title a {{ color: #111; text-decoration: none; }}
-    .title a:hover {{ text-decoration: underline; }}
-    .authors {{ font-size: 0.88rem; color: #444; margin-bottom: 8px; }}
-    .hits {{ font-size: 0.82rem; margin-bottom: 10px; }}
-    .kw {{ background: #fff3cd; border: 1px solid #ffeeba; color: #856404; padding: 1px 6px; border-radius: 4px; margin-right: 4px; display: inline-block; }}
-    .abstract {{ font-size: 0.92rem; color: #333; margin: 0; }}
-    mark {{ background-color: #fff176; padding: 0 2px; border-radius: 2px; }}
-</style>
-</head>
-<body>
-<header>
-    <h1>arXiv Daily Filtered Digest</h1>
-    <div class="sub">Generated: {today_str} | Total: <strong>{len(papers)}</strong> (NEW: <strong>{new_count}</strong>, Updated: <strong>{upd_count}</strong> | past {lookback_hours} hours)</div>
-    {filter_bar_html}
-    {nav_html}
-</header>
-<p id="empty-filter-msg" style="display:none;">選択中の条件に該当する論文はありません。</p>
-{body_content}
-<script>
-function setFilter(mode) {{
-    document.querySelectorAll('.filter-btn').forEach(function(btn) {{
-        btn.classList.toggle('active', btn.dataset.filter === mode);
-    }});
-
-    var totalVisible = 0;
-    document.querySelectorAll('.cat-section').forEach(function(sec) {{
-        var cards = sec.querySelectorAll('.card');
-        var visibleCount = 0;
-        cards.forEach(function(card) {{
-            var show = (mode === 'all') || (card.dataset.status === mode);
-            card.style.display = show ? '' : 'none';
-            if (show) visibleCount++;
-        }});
-
-        totalVisible += visibleCount;
-        sec.style.display = visibleCount > 0 ? '' : 'none';
-        var countEl = sec.querySelector('.cat-count');
-        if (countEl) countEl.textContent = '(' + visibleCount + ')';
-
-        var pill = document.querySelector('.nav-pill[data-target="' + sec.id + '"]');
-        if (pill) {{
-            pill.style.display = visibleCount > 0 ? '' : 'none';
-            var pillCount = pill.querySelector('.pill-count');
-            if (pillCount) pillCount.textContent = '(' + visibleCount + ')';
-        }}
-    }});
-
-    var emptyMsg = document.getElementById('empty-filter-msg');
-    if (emptyMsg) emptyMsg.style.display = (totalVisible === 0) ? '' : 'none';
-}}
-
-document.addEventListener('DOMContentLoaded', function() {{
-    if (document.querySelector('.filter-bar')) {{
-        setFilter('{default_mode}');
-    }}
-}});
-</script>
-</body>
-</html>
-"""
-  os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-  with open(output_path, "w", encoding="utf-8") as f:
-    f.write(html_doc)
-
-
-if __name__ == "__main__":
-  regex = build_regex(KEYWORDS)
-  xml_pages = fetch_arxiv_papers(CATEGORIES)
-  papers, hours = parse_and_filter(xml_pages, regex)
-
-  # 1. メインページ（最初は NEW のみ表示・ボタンで Updated やすべてに切替可能）
-  generate_html(
-      papers,
-      regex,
-      hours,
-      "public/index.html",
-      default_mode="new",
-      show_filter_bar=True,
-  )
-
-  # 2. NEW 専用ページ（URL末尾に /new.html をつけて開く用）
-  new_only_papers = [p for p in papers if p["is_new"]]
-  generate_html(
-      new_only_papers,
-      regex,
-      hours,
-      "public/new.html",
-      default_mode="all",
-      show_filter_bar=False,
-  )
+    .nav-pill:hover {{ background: #b31b1b; color: #
