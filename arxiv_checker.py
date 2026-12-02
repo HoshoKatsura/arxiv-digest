@@ -117,35 +117,69 @@ def build_regex(keywords):
   return re.compile("(" + "|".join(patterns) + ")", re.IGNORECASE)
 
 
+def _request_arxiv_page(cat_query, start, max_results, headers, retries=3):
+  params = {
+      "search_query": cat_query,
+      "sortBy": "lastUpdatedDate",
+      "sortOrder": "descending",
+      "start": str(start),
+      "max_results": str(max_results),
+  }
+  url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
+
+  for attempt in range(retries):
+    req = urllib.request.Request(url, headers=headers)
+    try:
+      with urllib.request.urlopen(req, timeout=60) as res:
+        return res.read()
+    except urllib.error.HTTPError as e:
+      print(
+          f"arXiv API HTTP {e.code} (start={start}, attempt"
+          f" {attempt + 1}/{retries})"
+      )
+      if attempt == retries - 1:
+        raise
+      time.sleep(10 * (attempt + 1))
+    except (urllib.error.URLError, TimeoutError) as e:
+      print(
+          f"arXiv API network error: {e} (start={start}, attempt"
+          f" {attempt + 1}/{retries})"
+      )
+      if attempt == retries - 1:
+        raise
+      time.sleep(10 * (attempt + 1))
+
+
 def fetch_arxiv_papers(categories, total_results=750, page_size=250):
   cat_query = " OR ".join(f"cat:{c}" for c in categories)
-  xml_pages = []
+  headers = {
+      "User-Agent": "arxiv-daily-digest/1.0 (mailto:your-email@example.com)",
+      "Accept": "application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+  }
 
-  for start in range(0, total_results, page_size):
-    params = {
-        "search_query": cat_query,
-        "sortBy": "lastUpdatedDate",
-        "sortOrder": "descending",
-        "start": str(start),
-        "max_results": str(page_size),
-    }
-    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "arxiv-digest-bot/1.0"}
+  # 連続アクセスによる 403 回避のため、まずは 1 回のリクエストで全件取得を試みる
+  try:
+    single_page = _request_arxiv_page(
+        cat_query, start=0, max_results=total_results, headers=headers
     )
+    return [single_page]
+  except urllib.error.HTTPError as e:
+    # 403/429 は分割しても拒否されるためそのまま送出
+    if e.code in (403, 429):
+      raise
+    print("Single-request fetch failed; falling back to paginated fetch...")
+  except (urllib.error.URLError, TimeoutError):
+    print("Single-request fetch timed out; falling back to paginated fetch...")
 
-    for attempt in range(3):
-      try:
-        with urllib.request.urlopen(req, timeout=45) as res:
-          xml_pages.append(res.read())
-        break
-      except (urllib.error.URLError, TimeoutError):
-        if attempt == 2:
-          raise
-        time.sleep(5 * (attempt + 1))
-
+  # フォールバック：タイムアウト等の場合のみ 250 件ずつ（5 秒間隔）で取得
+  xml_pages = []
+  for start in range(0, total_results, page_size):
+    page = _request_arxiv_page(
+        cat_query, start=start, max_results=page_size, headers=headers
+    )
+    xml_pages.append(page)
     if start + page_size < total_results:
-      time.sleep(3)
+      time.sleep(5)
 
   return xml_pages
 
